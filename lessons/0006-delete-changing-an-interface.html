@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Deleting rules</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<main>
+
+<p class="eyebrow">Lesson 0006 · Redirect Portal · Effect 4.1</p>
+<h1>Delete: changing an interface</h1>
+<p class="subtitle">Add one method to <code>RedirectRepo</code>, then let the compiler walk you to every place that has to catch up. When it's quiet, the feature is done.</p>
+
+<p>This is a short lesson with a different shape from the others. There's no new exercise file: you edit your own code from 0003, 0004 and 0005. That's what real feature work looks like, and it's where typed Effect code pays off. The interface, the error channels and the API contract are all types, so "what else do I need to change?" has a precise answer.</p>
+<p>This lesson's single win: <strong>a changed contract is a to-do list</strong>. You make the change at the top, and <code>tsc</code> lists everything below it that's now out of date.</p>
+
+<h2>1 · Where the change lands</h2>
+
+<pre><code>RedirectRepo interface  + remove(source)          <span class="c">// 0003/repo.ts   ← you start here</span>
+├─ layerMemory          + remove                  <span class="c">// 0003/repo.ts   ← tsc points here</span>
+├─ stub in stub.test.ts + remove                  <span class="c">// 0003           ← and here</span>
+└─ layerSql             + remove                  <span class="c">// 0005/sql.ts    ← and here</span>
+
+removeRule(service, source)                       <span class="c">// 0003/repo.ts, next to submitRule</span>
+
+api.ts       + DELETE endpoint                    <span class="c">// 0004</span>
+handlers.ts  + remove handler                     <span class="c">// 0004  ← handleAll points here</span></code></pre>
+
+<p>Run <code>bun run check:all</code> (new) as you go. It runs every lesson's check in order and stops at the first one that fails. Your edits touch four lessons, so all of them need to stay green.</p>
+
+<h2>2 · Two levels of "delete"</h2>
+
+<p>Deleting has two parts, and they belong in different places:</p>
+<ul>
+  <li><strong>Storage: <code>repo.remove(source)</code></strong> removes the row, and that's all it does. If there's no such row, nothing happens, just like <code>Map.delete</code> or SQL's <code>DELETE … WHERE</code>. It's <em>idempotent</em> and can't fail, like <code>save</code>.</li>
+  <li><strong>Domain: <code>removeRule(service, source)</code></strong> encodes the rules. The rule must exist (<code>UnknownRule</code>), and only its owner may delete it (<code>ForeignRule</code>, from 0002). It returns the removed rule.</li>
+</ul>
+<p>It's the same split as <code>save</code> vs <code>submitRule</code>. The repo stores things, and the domain function decides what's allowed. That's also why the stub in 0003 could test <code>submitRule</code>'s logic without a database.</p>
+
+<h2>3 · A domain "not found", and an API one</h2>
+
+<p>The API already has <code>RuleNotFound</code> (404). Why not fail <code>removeRule</code> with that? Because <code>RuleNotFound</code> is a <code>Schema.TaggedError</code> that lives in <code>api.ts</code>. Using it in the domain would make <code>repo.ts</code> import the HTTP contract, so the dependency would point the wrong way. The domain gets its own <code>UnknownRule</code> (<code>Data.TaggedError</code>), and the handler translates it, like it already does with <code>RuleConflict → SourceTaken</code>.<span class="sidenote">Reusing <code>ForeignRule</code> for "not your rule to delete" works because its fields fit: <code>service</code> is who's asking, and <code>claimedBy</code> is who owns the rule. If the meanings ever diverge, give delete its own error.</span></p>
+
+<h2>4 · <code>DELETE</code> in HttpApi</h2>
+
+<pre><code>HttpApiEndpoint.delete("remove", "/services/:service/rules", {
+  params: { service: Schema.NonEmptyString },
+  query: { source: Path },                <span class="c">// DELETE has no body here: ?source=/old-blog</span>
+  success: RedirectRule,                  <span class="c">// the rule that was removed</span>
+  error: [RuleNotFound, NotYourRule],
+})</code></pre>
+
+<p><code>delete</code> is a reserved word, so you can't import it as a plain function name. On the namespace it's fine: <code>HttpApiEndpoint.delete</code>. As soon as the endpoint is in the group, <code>handleAll</code> in <code>handlers.ts</code> reports a missing <code>remove</code> key. It's the same compiler-led flow, this time one level up.</p>
+
+<h2>5 · Your turn</h2>
+
+<div class="term">cd redirect-portal
+bun run check 0006     <span class="c"># this lesson's tests (they exercise your 0003–0005 code)</span>
+bun run check:all      <span class="c"># everything, before you call it done</span></div>
+
+<div class="exercise">
+  <h3>Exercise 1 · <code>remove</code> on the interface, and every implementation</h3>
+  <p>Add <code>remove: (source: string) =&gt; Effect.Effect&lt;void&gt;</code> to <code>RedirectRepo</code> in <code>src/0003/repo.ts</code>. Then run <code>bun run check:all</code> and fix whatever it reports, one by one. Before you run it: <strong>predict how many places will break.</strong> The 0006 tests run your <code>remove</code> against <em>both</em> layers.</p>
+  <details><summary>Hint</summary><p>Memory: copy the <code>Map</code>, <code>.delete(source)</code> on the copy, and return the copy (<code>Map.delete</code> returns a boolean, not the map). SQL: <code>sql`DELETE FROM redirect_rules WHERE source = ${source}`</code>, then <code>asVoid</code> and <code>orDie</code>. The stub test: anything that type-checks, since it's never called.</p></details>
+</div>
+<div class="exercise">
+  <h3>Exercise 2 · <code>UnknownRule</code> and <code>removeRule</code></h3>
+  <p>In <code>src/0003/repo.ts</code>, next to <code>submitRule</code>: define <code>UnknownRule</code> (tag <code>"UnknownRule"</code>, carrying <code>source</code>), then write <code>removeRule(service, source)</code> with <code>Effect.fn("removeRule")</code> and an <code>Effect.fn.Return&lt;RedirectRule, UnknownRule | ForeignRule, RedirectRepo&gt;</code> annotation. If the rule is missing, fail with <code>UnknownRule</code>. If another service owns it, fail with <code>ForeignRule</code> and leave it in place. Otherwise remove it and return it.</p>
+</div>
+<div class="exercise">
+  <h3>Exercise 3 · The endpoint and its handler</h3>
+  <p>Add the <code>remove</code> endpoint from section 4 to <code>src/0004/api.ts</code>, then the handler in <code>handlers.ts</code>: <code>UnknownRule → RuleNotFound</code>, <code>ForeignRule → NotYourRule</code>. No <code>Effect.die</code> case this time. Can you say why?</p>
+  <details><summary>Hint</summary><p>It has the same shape as <code>submit</code>: <code>removeRule(params.service, query.source)</code>, then <code>provideService</code>, then <code>catchTags</code>. There's no <code>InvalidRule</code> because nothing is being decoded from <code>unknown</code>.</p></details>
+</div>
+<div class="exercise">
+  <h3>Exercise 4 · Try it</h3>
+<div class="term">bun src/0005/server.ts
+curl -i -X DELETE 'localhost:3000/services/shop/rules?source=/old-blog'
+curl -i -X DELETE 'localhost:3000/services/marketing/rules?source=/old-blog'
+curl -i -X DELETE 'localhost:3000/services/marketing/rules?source=/old-blog'</div>
+  <p>Predict all three status codes first. Your <code>portal.db</code> from 0005 should still have <code>/old-blog</code> in it. Then open <code>localhost:3000/openapi.json</code>: the new endpoint is already documented.</p>
+</div>
+
+<p>The reference solution is in <code>redirect-portal/solutions/0006/</code>. It has full copies of the four changed files, plus <code>stub.test.ts.diff</code> for the one-line stub fix.</p>
+
+<h2>6 · Check yourself</h2>
+<p>Answer from memory first, then check.</p>
+
+<div class="quiz"><script type="application/json">[
+  {
+    "q": "You add <code>remove</code> to the <code>RedirectRepo</code> interface. Where does the compiler complain?",
+    "options": ["Only in the file defining RedirectRepo", "Nowhere until a test calls remove", "Every implementation, including stubs, lacking it", "At runtime, when layerSql gets built"],
+    "answer": 2,
+    "why": "<code>RedirectRepo.of({...})</code> and <code>Layer.succeed(RedirectRepo, ...)</code> must supply the whole interface. Every implementation and every stub is checked, whether or not anything calls the new method yet."
+  },
+  {
+    "q": "Why does <code>repo.remove</code> on an unknown source succeed instead of failing?",
+    "options": ["Idempotent storage; ownership and existence live above", "SQLite cannot report how many rows changed", "Effect forbids typed errors on void returns", "The API layer would swallow it anyway"],
+    "answer": 0,
+    "why": "Storage stays simple and idempotent, like <code>Map.delete</code>. Whether a missing rule is an error is a domain decision, so <code>removeRule</code> checks for it with <code>find</code> first."
+  },
+  {
+    "q": "Why does <code>removeRule</code> fail with <code>UnknownRule</code> rather than the API's <code>RuleNotFound</code>?",
+    "options": ["RuleNotFound cannot be constructed outside handlers", "Data errors run faster than Schema", "UnknownRule carries more fields than RuleNotFound", "The domain shouldn't depend on HTTP"],
+    "answer": 3,
+    "why": "<code>RuleNotFound</code> lives in the API contract. If <code>repo.ts</code> imported it, the domain would depend on the HTTP layer. Domain errors stay in the domain, and the handler translates them at the edge."
+  },
+  {
+    "q": "Two requests race: <code>find</code> sees marketing's rule, then something changes the row before <code>remove</code>. What closes that gap?",
+    "options": ["Wrapping removeRule in Effect.retry", "A transaction around both steps", "Declaring RuleConflict on the endpoint", "Running requests on one fiber"],
+    "answer": 1,
+    "why": "Find-then-act is only safe if nothing can happen in between. <code>sql.withTransaction</code> makes both steps one unit. <code>submitRule</code> has the same gap, so it's a good first use of transactions."
+  }
+]</script></div>
+<script src="../assets/quiz.js"></script>
+
+<div class="callout">
+  <span class="label">Ask your teacher</span>
+  <p>Good questions: <em>how would I make <code>removeRule</code> and <code>submitRule</code> transactional without the domain knowing about SQL? Should <code>remove</code> return whether it deleted something? When would I version the API instead of just adding an endpoint?</em></p>
+</div>
+
+<nav class="lesson-nav">
+  <a href="0005-sql-persistence.html">← 0005 SQLite</a>
+  <a href="../reference/effect-core-cheatsheet.html">Cheat sheet</a>
+  <a href="0007-sync-flaky-services.html">0007 Sync →</a>
+</nav>
+
+</main>
+</body>
+</html>

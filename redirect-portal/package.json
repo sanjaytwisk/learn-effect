@@ -1,0 +1,22 @@
+{
+  "name": "redirect-portal",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "check": "./check.sh",
+    "format": "prettier --write src solutions",
+    "format:check": "prettier --check src solutions",
+    "check:all": "for l in $(ls src); do ./check.sh \"$l\" || exit 1; done"
+  },
+  "dependencies": {
+    "@effect/sql-sqlite-bun": "4.1.4",
+    "effect": "4.1.4"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.4",
+    "prettier": "^3.10.1",
+    "typescript": "^7.0.2"
+  }
+}

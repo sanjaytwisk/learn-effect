@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Effect Core Cheatsheet</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<main>
+<p class="eyebrow">Reference · Effect 4.1 · grows with each lesson</p>
+<h1>Effect core cheat sheet</h1>
+<p class="subtitle">Only what you've learned so far. Every snippet type-checks against <code>effect@4.1.4</code>.</p>
+
+<h2>The type</h2>
+<pre><code>Effect.Effect&lt;A, E = never, R = never&gt;
+<span class="c">// A = success value   E = expected (typed) failures   R = required services</span>
+Effect.Success&lt;typeof eff&gt;   Effect.Error&lt;typeof eff&gt;   <span class="c">// extract A / E</span></code></pre>
+<p>Effects are lazy. Defining one does nothing, and running it executes the description. <a href="../lessons/0001-first-effect-resolving-redirects.html">Lesson 0001</a></p>
+
+<h2>Constructors</h2>
+<table>
+<tr><th>Use</th><th>When</th></tr>
+<tr><td><code>Effect.succeed(a)</code></td><td>You already have the value</td></tr>
+<tr><td><code>Effect.fail(e)</code></td><td>Expected failure, usually a tagged error</td></tr>
+<tr><td><code>Effect.sync(() =&gt; a)</code></td><td>Side effect that cannot fail (a throw here becomes a <em>defect</em>)</td></tr>
+<tr><td><code>Effect.try({ try, catch })</code></td><td>Sync code that may throw → typed error</td></tr>
+<tr><td><code>Effect.tryPromise({ try, catch })</code></td><td>Promise that may reject → typed error</td></tr>
+</table>
+
+<h2>Tagged errors</h2>
+<pre><code><span class="k">class</span> RuleNotFound <span class="k">extends</span> Data.TaggedError("RuleNotFound")&lt;{
+  readonly path: string
+}&gt; {}
+
+Effect.fail(<span class="k">new</span> RuleNotFound({ path }))
+<span class="k">return yield*</span> <span class="k">new</span> RuleNotFound({ path })      <span class="c">// inside Effect.gen: yieldable</span></code></pre>
+
+<h2>Effect.gen</h2>
+<pre><code>Effect.gen(<span class="k">function*</span> () {
+  <span class="k">const</span> a = <span class="k">yield*</span> effectA       <span class="c">// unwrap success; a failure short-circuits</span>
+  <span class="k">const</span> b = <span class="k">yield*</span> effectB(a)
+  <span class="k">return</span> a + b                  <span class="c">// becomes A</span>
+})                                <span class="c">// E = union of all yielded errors</span></code></pre>
+
+<h2>Pipelines &amp; error handling</h2>
+<pre><code>eff.pipe(
+  Effect.map((a) =&gt; ...),                         <span class="c">// transform success</span>
+  Effect.catchTag("RuleNotFound", (e) =&gt; ...),    <span class="c">// handle ONE tag, removed from E</span>
+  Effect.catchTags({ A: (e) =&gt; ..., B: ... }),   <span class="c">// handle several tags</span>
+  Effect.catch((e) =&gt; ...),                       <span class="c">// handle ALL typed errors (v3: catchAll)</span>
+)</code></pre>
+
+<h2>Services &amp; layers</h2>
+<table>
+<tr><th>Use</th><th>When</th></tr>
+<tr><td><code>class X extends Context.Service&lt;X, {…}&gt;()("pkg/X") {}</code></td><td>Declare a dependency: key + interface, no implementation</td></tr>
+<tr><td><code>yield* X</code> / <code>X.use((x) =&gt; …)</code></td><td>Use it; adds <code>X</code> to <code>R</code></td></tr>
+<tr><td><code>Layer.succeed(X, X.of({…}))</code></td><td>Provide a ready value (stubs in tests)</td></tr>
+<tr><td><code>Layer.effect(X, Effect.gen(…))</code></td><td>Build it with setup, such as a <code>Ref.make</code>; runs per build</td></tr>
+<tr><td><code>Effect.provide(layer)</code></td><td>Remove the requirement so <code>R = never</code></td></tr>
+<tr><td><code>Effect.fn("name")(function* (…): Effect.fn.Return&lt;A, E, R&gt; {…})</code></td><td>Reusable effectful function (prefer over <code>() =&gt; Effect.gen</code>)</td></tr>
+</table>
+
+<h2>HttpApi (0004)</h2>
+<table>
+<tr><th>Use</th><th>When</th></tr>
+<tr><td><code>Schema.TaggedError&lt;X&gt;()("X", {…}, { httpApiStatus: 409 })</code></td><td>An error that crosses the wire, with its status</td></tr>
+<tr><td><code>HttpApiEndpoint.get/post("name", "/path/:p", { params, query, payload, success, error })</code></td><td>One endpoint; inputs are decoded before the handler (bad input → 400)</td></tr>
+<tr><td><code>HttpApiGroup.make("g").add(…)</code> · <code>HttpApi.make("api").add(G)</code></td><td>The contract. Keep it free of server code</td></tr>
+<tr><td><code>HttpApiBuilder.group(Api, "g", Effect.fn(function* (handlers) { … handlers.handleAll({…}) }))</code></td><td>Implement a group; the outer generator runs once at build</td></tr>
+<tr><td><code>Effect.provideService(Svc, svc)</code> inside a handler</td><td>Satisfy a requirement so it doesn't become per-request</td></tr>
+<tr><td><code>Effect.die(e)</code></td><td>"Impossible" → a defect (500), not a typed error</td></tr>
+<tr><td><code>HttpRouter.toWebHandler(layer).handler</code></td><td><code>(Request) =&gt; Promise&lt;Response&gt;</code>: for <code>Bun.serve</code> and tests</td></tr>
+<tr><td><code>HttpApiTest.groups(Api, ["g"])</code></td><td>Typed in-memory client for tests</td></tr>
+</table>
+
+<h2>Running (only at the edge)</h2>
+<table>
+<tr><th>Runner</th><th>Returns</th></tr>
+<tr><td><code>Effect.runPromise(eff)</code></td><td><code>Promise&lt;A&gt;</code>, which rejects on failure</td></tr>
+<tr><td><code>Effect.runPromiseExit(eff)</code></td><td><code>Promise&lt;Exit&lt;A, E&gt;&gt;</code>, which never rejects</td></tr>
+<tr><td><code>Effect.runSync(eff)</code></td><td><code>A</code>. It throws on failure or async work</td></tr>
+<tr><td><code>Effect.result(eff)</code></td><td>Not a runner. Gives <code>Effect&lt;Result&lt;A, E&gt;, never&gt;</code> (errors as values)</td></tr>
+</table>
+
+<h2>v3 → v4 renames you'll meet in old blog posts</h2>
+<table>
+<tr><th>v3</th><th>v4</th></tr>
+<tr><td><code>Effect.catchAll</code></td><td><code>Effect.catch</code></td></tr>
+<tr><td><code>Effect.catchAllCause</code></td><td><code>Effect.catchCause</code></td></tr>
+<tr><td><code>Context.Tag</code> / <code>Effect.Service</code></td><td><code>Context.Service</code> (0003)</td></tr>
+<tr><td><code>@effect/platform</code> HTTP</td><td><code>effect/http</code>, <code>effect/http-api</code></td></tr>
+</table>
+<p class="sidenote">Sources: <a href="https://effect.website/docs/v4/getting-started/creating-effects">Creating Effects</a> · <a href="https://effect.website/docs/v4/getting-started/running-effects">Running Effects</a> · <a href="https://effect.website/docs/v4/error-management/expected-errors">Expected Errors</a> · <a href="https://github.com/Effect-TS/effect/blob/main/MIGRATION.md">MIGRATION.md</a></p>
+</main>
+</body>
+</html>

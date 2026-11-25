@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Services and Layers</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<main>
+
+<p class="eyebrow">Lesson 0003 · Redirect Portal · Effect 4.1</p>
+<h1>Services and layers: a place to keep rules</h1>
+<p class="subtitle">Code says <em>what</em> it needs, the type keeps track of it, and you pick the implementation at the edge: in memory today, SQL later, a stub in tests.</p>
+
+<p>The portal can now decode a rule (0002) and resolve redirects (0001). It still can't <em>remember</em> one. In lesson 0001, every function took <code>rules: ReadonlyArray&lt;RedirectRule&gt;</code> as a parameter. That works for one function, but once storage is a database, every caller up the chain has to pass a connection along, and tests have to build a real one.</p>
+<p>This lesson's single win: <strong>depend on an interface, and let the type system track the dependency</strong>. In Effect that interface is a <em>service</em>, and the thing that builds it is a <em>layer</em>.</p>
+
+<h2>1 · The third slot: <code>R</code></h2>
+
+<p>You've used two of <code>Effect&lt;A, E, R&gt;</code>'s slots so far. <code>R</code> ("requirements") lists the services an effect needs before it can run. It has been <code>never</code> all along, meaning "needs nothing".</p>
+
+<pre><code>Effect&lt;RedirectRule, RuleConflict, RedirectRepo&gt;
+<span class="c">//     ^ succeeds with  ^ may fail with  ^ can't run until someone provides a RedirectRepo</span></code></pre>
+
+<p>Compare this with async/await. There, a hidden dependency (an imported <code>db</code> singleton) is invisible in the signature. Here it's part of the type, so the compiler checks that something provides it.</p>
+
+<h2>2 · Declaring a service</h2>
+
+<p>A service is a <em>key</em> plus an <em>interface</em>. In v4 you declare both with one class:</p>
+
+<pre><code><span class="k">import</span> { Context, Effect } <span class="k">from</span> "effect"
+
+<span class="k">class</span> Clock <span class="k">extends</span> Context.Service&lt;Clock, {
+  now(): Effect.Effect&lt;number&gt;
+  <span class="k">readonly</span> timezone: Effect.Effect&lt;string&gt;
+}&gt;()("redirect-portal/Clock") {}</code></pre>
+
+<p>Read it as: "<code>Clock</code> is a key. Whoever provides it must supply an object of this shape." The string is the runtime identity, so make it unique (<code>package/path</code> is the convention). The odd <code>&lt;Clock, …&gt;()(…)</code> double call lets the class refer to itself in its own type.<span class="sidenote">v3 → v4: <code>Context.Tag</code>, <code>Effect.Tag</code> and <code>Effect.Service</code> all became <code>Context.Service</code>. The v3 "accessors" (<code>Clock.now()</code> as a static) are gone; use <code>Clock.use(c =&gt; c.now())</code> or <code>yield* Clock</code>. See the <a href="https://github.com/Effect-TS/effect/blob/main/MIGRATION.md">migration guide</a>.</span></p>
+
+<p>Notice there's no implementation. The interface says nothing about Maps, SQL or HTTP. <code>Clock["Service"]</code> gives you the interface type if you need it.</p>
+
+<h2>3 · Using a service: <code>yield*</code> the key</h2>
+
+<pre><code><span class="k">const</span> stamp = Effect.gen(<span class="k">function</span>* () {
+  <span class="k">const</span> clock = <span class="k">yield</span>* Clock        <span class="c">// "give me the Clock", added to R</span>
+  <span class="k">return</span> <span class="k">yield</span>* clock.now()
+})
+<span class="c">// Effect&lt;number, never, Clock&gt;</span>
+
+Clock.use((clock) =&gt; clock.now())     <span class="c">// same thing, one-liner form</span></code></pre>
+
+<p>That's the same <code>yield*</code> from your last question. A service key is yieldable too: running it means "look this service up in the context". If nobody provided it, the compiler stops you:</p>
+
+<div class="term">Effect.runPromise(stamp)
+<span class="c">// ✗ Type 'Clock' is not assignable to type 'never'.</span></div>
+
+<p><code>runPromise</code> only accepts <code>R = never</code>. Requirements have to be satisfied before the program runs.</p>
+
+<h2>4 · Layers build services</h2>
+
+<p>A <code>Layer&lt;ROut, E, RIn&gt;</code> is a recipe that builds one or more services. It can do effectful setup (open a connection, allocate state), fail with <code>E</code>, and need other services <code>RIn</code>. Two constructors cover most needs:</p>
+
+<pre><code>Layer.succeed(Clock, Clock.of({ ... }))      <span class="c">// you already have the value</span>
+Layer.effect(Clock, Effect.gen(<span class="k">function</span>* () {  <span class="c">// build it with an effect</span>
+  <span class="k">const</span> start = <span class="k">yield</span>* someSetup
+  <span class="k">return</span> Clock.of({ ... })
+}))</code></pre>
+
+<p><code>Clock.of(...)</code> does nothing at runtime. It just checks your object against the interface and gives better errors than a bare literal. By convention, layers live on the class as statics: <code>static readonly layerMemory = Layer.effect(...)</code>.</p>
+
+<p>Then <code>Effect.provide</code> removes the requirement:</p>
+
+<pre><code>stamp.pipe(Effect.provide(Clock.layerSystem))   <span class="c">// Effect&lt;number, never, never&gt;: runnable</span></code></pre>
+
+<h2>5 · State in a layer: <code>Ref</code></h2>
+
+<p>An in-memory repo needs mutable state. <code>Ref&lt;A&gt;</code> is Effect's mutable cell: reading and writing it are effects, and updates are atomic.</p>
+
+<pre><code><span class="k">const</span> counter = <span class="k">yield</span>* Ref.make(0)          <span class="c">// creating it is an effect too</span>
+<span class="k">yield</span>* Ref.update(counter, (n) =&gt; n + 1)
+<span class="k">const</span> n = <span class="k">yield</span>* Ref.get(counter)</code></pre>
+
+<p>Here's the key point: <strong>where you call <code>Ref.make</code> decides who shares the state</strong>. Inside <code>Layer.effect</code>, it runs each time the layer is <em>built</em>, and each <code>Effect.provide</code> builds it again. So every test that provides <code>layerMemory</code> gets its own empty store, with no leftovers from other tests. One of the graded tests checks exactly this.<span class="sidenote">Keep the value inside a Ref immutable: <code>Ref.update(store, (m) =&gt; new Map(m).set(k, v))</code>, not <code>m.set(...)</code>. Mutating the Map in place skips the Ref, and anyone holding the old snapshot sees it change underneath them.</span></p>
+
+<h2>6 · Absence is not an error: <code>Option</code></h2>
+
+<p><code>find</code> returns <code>Option&lt;RedirectRule&gt;</code> rather than failing with <code>RuleNotFound</code>. A repo can't know whether a missing rule is a problem. For <code>submitRule</code>, a missing rule is the <em>normal</em> case. The caller decides whether absence is an error. You need three functions:</p>
+
+<pre><code>Option.fromNullishOr(map.get(k))   <span class="c">// undefined → None, value → Some(value)</span>
+Option.isSome(opt)                 <span class="c">// type guard; then opt.value is available</span>
+Option.some(x), Option.none()</code></pre>
+
+<h2>7 · <code>Effect.fn</code>: the idiomatic function</h2>
+
+<p>Your <code>ingestRule</code> is <code>(service, input) =&gt; Effect.gen(...)</code>. It works, but Effect's own guidance is to <strong>avoid functions that only wrap <code>Effect.gen</code></strong>. Use <code>Effect.fn</code> instead: same generator, plus a named tracing span and better stack traces, for free.</p>
+
+<pre><code><span class="k">export const</span> greet = Effect.fn("greet")(<span class="k">function</span>* (
+  name: string,
+): Effect.fn.Return&lt;string, NameTaken, UserRepo&gt; {
+  <span class="c">// ...</span>
+})
+<span class="c">// greet: (name: string) =&gt; Effect&lt;string, NameTaken, UserRepo&gt;</span></code></pre>
+
+<p><code>Effect.fn.Return&lt;A, E, R&gt;</code> is how you annotate the return type here (a generator can't be annotated as <code>Effect&lt;…&gt;</code> directly). The name string should match the variable name.<span class="sidenote">Use <code>Effect.fnUntraced</code> when you don't want a span, for example in hot loops or library internals.</span></p>
+
+<h2>8 · The payoff: swap the layer</h2>
+
+<p><code>submitRule</code> only knows the <code>RedirectRepo</code> <em>interface</em>. So in a test you can hand it anything with that shape, such as a stub that always reports a conflict and records every <code>save</code>. In lesson 5 you'll write <code>RedirectRepo.layerSql</code>, and <code>submitRule</code> won't change at all. That's the pitch: business logic that doesn't know or care where the data lives, and tests that don't need a database.</p>
+
+<h2>9 · Your turn: build it</h2>
+
+<p>Open <code>redirect-portal/src/0003/repo.ts</code> (and <code>stub.test.ts</code> for exercise 4).</p>
+
+<div class="term">cd redirect-portal
+bun run check 0003</div>
+
+<div class="exercise">
+  <h3>Exercise 1 · Declare <code>RedirectRepo</code></h3>
+  <p><code>find</code>, <code>save</code> and <code>all</code>, exactly as the comment describes. The type tests compare each member separately, so a red check tells you which one is off.</p>
+</div>
+<div class="exercise">
+  <h3>Exercise 2 · <code>RedirectRepo.layerMemory</code></h3>
+  <p>A <code>Layer.effect</code> that makes a <code>Ref</code> holding a <code>Map&lt;string, RedirectRule&gt;</code>, keyed by <code>source</code>, and returns <code>RedirectRepo.of({ ... })</code>.</p>
+  <details><summary>Hint</summary><p>Each method is a one-liner on the Ref: <code>Ref.get(store).pipe(Effect.map(...))</code> for reads, <code>Ref.update(store, ...)</code> for <code>save</code>. <code>all</code> is a property, so it's an Effect value, not a function: <code>[...m.values()]</code>.</p></details>
+</div>
+<div class="exercise">
+  <h3>Exercise 3 · <code>RuleConflict</code> + <code>submitRule</code></h3>
+  <p>Use <code>Effect.fn("submitRule")</code> and annotate with <code>Effect.fn.Return</code>. Write the annotation <em>first</em>, as before. This is the first time <code>R</code> isn't <code>never</code>.</p>
+  <details><summary>Hint</summary><p><code>const rule = yield* ingestRule(...)</code>, <code>const repo = yield* RedirectRepo</code>, then <code>yield* repo.find(rule.source)</code>. Narrow with <code>Option.isSome(existing) &amp;&amp; existing.value.service !== service</code>.</p></details>
+</div>
+<div class="exercise">
+  <h3>Exercise 4 · Write your own test with a stub layer</h3>
+  <p>In <code>stub.test.ts</code>, prove that a conflict never reaches <code>save</code>, using <code>Layer.succeed</code> and no <code>layerMemory</code>. The memory repo can't easily show "save was never called"; a stub can.</p>
+  <details><summary>Hint</summary><p><code>save: (rule) =&gt; Effect.sync(() =&gt; { saved.push(rule) })</code>. Run with <code>submitRule(...).pipe(Effect.result, Effect.provide(StubRepo))</code>. Put <code>Effect.result</code> before <code>provide</code>, or after; try both and see whether the type changes.</p></details>
+</div>
+
+<p>The reference solution is in <code>redirect-portal/solutions/0003/</code>.</p>
+
+<h2>10 · Check yourself</h2>
+<p>Answer from memory first, then check.</p>
+
+<div class="quiz"><script type="application/json">[
+  {
+    "q": "Inside <code>Effect.gen</code> you write <code>const repo = yield* RedirectRepo</code>. What changes in the effect's type?",
+    "options": ["<code>RedirectRepo</code> is added to <code>E</code>", "<code>RedirectRepo</code> is added to <code>R</code>", "<code>A</code> becomes the repo interface", "Nothing, because services are untyped"],
+    "answer": 1,
+    "why": "Asking for a service records it as a requirement in <code>R</code>. The effect can't be run until a layer or <code>provideService</code> removes it."
+  },
+  {
+    "q": "Two tests each run a program with <code>Effect.provide(RedirectRepo.layerMemory)</code>. Does the second test see rules the first one saved?",
+    "options": ["Yes, layers are global singletons", "Yes, because the Ref is module-level", "Only if both tests run concurrently", "No, each provide builds a fresh store"],
+    "answer": 3,
+    "why": "<code>Ref.make</code> runs inside <code>Layer.effect</code>, so it runs every time the layer is built. Each <code>Effect.provide</code> builds it again. If you made the Ref at module level instead, state would leak between tests."
+  },
+  {
+    "q": "Why does <code>find</code> return <code>Option</code> instead of failing with <code>RuleNotFound</code>?",
+    "options": ["Callers decide whether absence matters", "Option is faster than error handling", "Repositories can never have failures", "Effect forbids errors inside services"],
+    "answer": 0,
+    "why": "For <code>submitRule</code>, \"no rule yet\" is the happy path. For an HTTP <code>GET /rules/:source</code> it's a 404. The repo reports facts, and the caller turns absence into an error where that's meaningful."
+  },
+  {
+    "q": "What does <code>Effect.runPromise</code> do with an <code>Effect&lt;A, E, RedirectRepo&gt;</code>?",
+    "options": ["Runs it, failing if missing", "Builds a default RedirectRepo automatically", "Rejects it at compile time instead", "Runs it with an empty context"],
+    "answer": 2,
+    "why": "<code>runPromise</code> requires <code>R = never</code>, so a missing service is a type error, not a runtime surprise. Provide the layer first."
+  },
+  {
+    "q": "Compared with <code>(x) =&gt; Effect.gen(function* () { ... })</code>, what does <code>Effect.fn(\"name\")(function* (x) { ... })</code> add?",
+    "options": ["Automatic retries when the effect fails", "A tracing span and better stack traces", "Memoization of results by argument", "Requirements provided from the global context"],
+    "answer": 1,
+    "why": "Same generator body, but each call is wrapped in a span named <code>\"name\"</code> and failures point at the call site. That's why Effect's guidance prefers it for reusable functions. Use <code>fnUntraced</code> to skip the span."
+  }
+]</script></div>
+<script src="../assets/quiz.js"></script>
+
+<h2>Read next</h2>
+<div class="callout">
+  <span class="label">Primary source</span>
+  <p>The installed package ships runnable examples: <code>redirect-portal/node_modules/effect/ai-docs/src/01_effect/03_services/</code> (start with <code>01_service.ts</code> and <code>20_layer-composition.ts</code>) and <code>ai-docs/src/09_testing/20_layer-tests.ts</code>. They match your installed version exactly, which the web docs don't always do.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Ask your teacher</span>
+  <p>Good questions: <em>what's the difference between <code>Layer.provide</code> and <code>Layer.provideMerge</code>? When should a layer need another service (<code>RIn</code>)? Where does <code>Effect.provide</code> go in a real app, once or per request? How is this different from a DI container like InversifyJS or NestJS?</em></p>
+</div>
+
+<nav class="lesson-nav">
+  <a href="0002-schema-decoding-untrusted-rules.html">← 0002 Decoding untrusted rules</a>
+  <a href="../reference/effect-core-cheatsheet.html">Cheat sheet</a>
+  <a href="0004-httpapi-rules-over-http.html">0004 Rules over HTTP →</a>
+</nav>
+
+</main>
+</body>
+</html>

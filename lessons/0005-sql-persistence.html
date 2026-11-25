@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rules in SQLite</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<main>
+
+<p class="eyebrow">Lesson 0005 · Redirect Portal · Effect 4.1</p>
+<h1>SQLite: rules that survive a restart</h1>
+<p class="subtitle">Write a second implementation of <code>RedirectRepo</code>, this time backed by a real database. Swap one layer, and the domain logic, handlers and HTTP API stay exactly as they are.</p>
+
+<p>Right now every rule lives in a <code>Ref</code>, so restarting the server loses all of them. This lesson adds <code>layerSql</code>: the same <code>RedirectRepo</code> interface from 0003, implemented with <code>effect/sql</code> on Bun's built-in SQLite.</p>
+<p>This lesson's single win: <strong>the interface was the right seam</strong>. <code>submitRule</code>, the lesson-4 handlers and the lesson-4 HTTP tests don't change at all. The last test in this lesson runs lesson 4's <code>ApiRoutes</code> on SQLite, untouched. That's the "dependency injection" claim from your pitch, backed by your own code.</p>
+
+<h2>1 · Two layers of "interface + implementation"</h2>
+
+<p>You already know this shape from 0003, and SQL uses it one level down:</p>
+
+<pre><code>RedirectRepo          <span class="c">// your interface: find / save / all</span>
+├─ layerMemory        <span class="c">// 0003: a Ref&lt;Map&gt;</span>
+└─ layerSql           <span class="c">// 0005: needs a SqlClient ↓</span>
+
+SqlClient             <span class="c">// effect/sql's interface: run a query</span>
+└─ SqliteClient.layer <span class="c">// @effect/sql-sqlite-bun: Bun's sqlite</span>
+   (or sql-pg, sql-mysql2, … with the same SqlClient)</code></pre>
+
+<p><code>layerSql</code> depends on the generic <code>SqlClient</code>, not on SQLite. Only the final wiring picks a driver. Moving to Postgres later would mean swapping one layer in one place.<span class="sidenote">The driver is a separate package (<code>@effect/sql-sqlite-bun</code>, pinned to 4.1.4 to match <code>effect</code>). It calls a <code>bun:sqlite</code> method that Bun 1.0 doesn't have, which is why Bun was upgraded to 1.4.5 for this lesson.</span></p>
+
+<h2>2 · The <code>sql</code> tag</h2>
+
+<p>Get the client from context like any other service, then write queries as tagged templates:</p>
+
+<pre><code><span class="k">const</span> sql = <span class="k">yield*</span> SqlClient.SqlClient
+
+<span class="k">const</span> rows = <span class="k">yield*</span> sql`SELECT * FROM groups WHERE id = ${id}`
+<span class="c">// rows: ReadonlyArray&lt;unknown&gt;-ish. The query is an Effect, so nothing runs until it's yielded.</span>
+
+<span class="k">yield*</span> sql`INSERT INTO groups ${sql.insert({ id, name })}`
+<span class="c">// sql.insert(obj) expands to: (id, name) VALUES (?, ?)</span></code></pre>
+
+<p>An interpolation like <code>${id}</code> is <strong>not</strong> string concatenation. It becomes a bound parameter (<code>?</code>), so a value can never turn into SQL. That's the main reason to use the tag rather than building strings yourself.</p>
+<p>A query has type <code>Effect&lt;rows, SqlError&gt;</code>. The database can fail (locked, disk full, bad SQL), and the type says so.</p>
+
+<h2>3 · Migrations: the schema is code too</h2>
+
+<p>A fresh database has no tables. Migrations are Effects that run <em>once each</em>, in id order. The migrator records which ones have run in its own table (<code>effect_sql_migrations</code>), so starting the server again on an existing file skips them.</p>
+
+<pre><code><span class="k">export const</span> migrations = SqliteMigrator.fromRecord({
+  "0001_create_groups": Effect.gen(<span class="k">function*</span> () {
+    <span class="k">const</span> sql = <span class="k">yield*</span> SqlClient.SqlClient
+    <span class="k">yield*</span> sql`CREATE TABLE groups (id TEXT PRIMARY KEY, name TEXT NOT NULL)`
+  }),
+  <span class="c">// "0002_add_slug": … never edit 0001 once it has run somewhere; add a new one</span>
+})
+
+<span class="k">const</span> MigratorLayer = SqliteMigrator.layer({ loader: migrations })</code></pre>
+
+<p><code>SqliteMigrator.layer</code> is a layer that provides <em>nothing</em> (<code>Layer&lt;never, …, SqlClient&gt;</code>). You use it for its effect when built: by the time anything after it starts, the tables exist.<span class="sidenote">Real apps keep one file per migration and load them with <code>fromFileSystem</code>. An inline record keeps this lesson in one file.</span></p>
+
+<h2>4 · Rows are untrusted input</h2>
+
+<p>What comes back from <code>SELECT</code> is whatever is in the file. Someone may have edited it by hand, an old version of the app may have written it, or a migration may have gone wrong. Casting it to <code>RedirectRule</code> would be a lie. <code>SqlSchema</code> pairs a query with schemas for its input and output:</p>
+
+<pre><code><span class="k">const</span> findById = SqlSchema.findOneOption({
+  Request: GroupId,                       <span class="c">// encodes the argument</span>
+  Result: Group,                          <span class="c">// decodes the row</span>
+  execute: (id) =&gt; sql`SELECT * FROM groups WHERE id = ${id}`,
+})
+<span class="c">// findById: (id: GroupId) =&gt; Effect&lt;Option&lt;Group&gt;, SqlError | SchemaError&gt;</span>
+
+<span class="k">const</span> listAll = SqlSchema.findAll({
+  Request: Schema.Void,                   <span class="c">// no argument: call it as listAll(undefined)</span>
+  Result: Group,
+  execute: () =&gt; sql`SELECT * FROM groups`,
+})
+<span class="c">// listAll: (_: void) =&gt; Effect&lt;Array&lt;Group&gt;, SqlError | SchemaError&gt;</span></code></pre>
+
+<p>Since the columns are named like <code>RedirectRule</code>'s fields, the schema from 0002 works directly as <code>Result</code>. A row with <code>statusCode = 999</code> fails to decode, exactly like an HTTP payload with 999 does. It's the same schema at every boundary.</p>
+<p>There are also <code>findOne</code> (fails with <code>NoSuchElementError</code> when empty), <code>findNonEmpty</code>, and <code>SqlSchema.void</code> for writes.</p>
+
+<h2>5 · Which failures belong in the type?</h2>
+
+<p>Your <code>RedirectRepo</code> interface says nothing can fail. The SQL implementation can fail with <code>SqlError</code> and <code>SchemaError</code>. There are two honest options:</p>
+<ul>
+  <li><strong>Widen the interface</strong> to <code>Effect&lt;…, RepoError&gt;</code>. Every caller (<code>submitRule</code>, every handler) must then handle or declare it. That's worth it if some caller can actually <em>do</em> something, such as retrying or falling back to a cache.</li>
+  <li><strong>Make it a defect</strong> with <code>Effect.orDie</code>. The interface stays as it is, and a broken database becomes a 500 with the cause in the logs. That's the right call when no caller could handle it.</li>
+</ul>
+<p>It's the same reasoning as <code>InvalidRule → Effect.die</code> in 0004. Typed errors are for cases the caller can respond to, and defects are for "something is broken". Ask yourself: what would <code>submitRule</code> do with a "disk full" error? There's nothing useful it can do, so use <code>orDie</code>. The <code>effect</code> package's own SQL example makes the same choice.<span class="sidenote">Defects aren't hidden. They keep the full cause, show up in logs and traces, and <code>Effect.exit</code> lets a test check for one, which the "corrupt row" test does.</span></p>
+
+<h2>6 · Wiring: errors at startup are fine</h2>
+
+<p>Three layers, each needing the one below:</p>
+
+<pre><code>layerSql.pipe(
+  Layer.provide(MigratorLayer),      <span class="c">// built first: tables exist before layerSql runs</span>
+  Layer.provide(SqliteClient.layer({ filename })),  <span class="c">// one client, shared by both</span>
+)
+<span class="c">// Layer&lt;RedirectRepo, SqlError | MigrationError, never&gt;</span></code></pre>
+
+<p>Look at the error channel: <code>SqlError | MigrationError</code> is back, but on the <em>layer</em>, not on <code>find</code>. A layer's error means "the app couldn't start": the file can't be opened, or a migration failed. That's exactly when you want a loud crash, before the server accepts a single request.</p>
+<p>Leave a <code>provide</code> out and <code>tsc</code> tells you what's missing (<code>SqlClient</code> still required). The same per-request requirement error from 0004 also shows up in <code>server.ts</code>. You won't get a runtime surprise.</p>
+
+<h2>7 · Your turn: build it</h2>
+
+<p>Open <code>redirect-portal/src/0005/sql.ts</code>. The tests are in <code>sql.test.ts</code>.</p>
+
+<div class="term">cd redirect-portal
+bun run check 0005</div>
+
+<div class="exercise">
+  <h3>Exercise 1 · The migration</h3>
+  <p>Create <code>redirect_rules</code> with the four columns from the comment, with <code>source</code> as the primary key. The test reads the table's columns back from SQLite.</p>
+  <details><summary>Hint</summary><p>Copy the shape from section 3: one key, <code>"0001_create_redirect_rules"</code>, whose value is an <code>Effect.gen</code> that yields <code>SqlClient.SqlClient</code> and then a <code>CREATE TABLE</code>.</p></details>
+</div>
+<div class="exercise">
+  <h3>Exercise 2 · <code>layerSql</code></h3>
+  <p>Implement <code>find</code>, <code>all</code> and <code>save</code>. Decode reads with <code>SqlSchema</code> using lesson 0002's schemas. <code>save</code> must <em>replace</em> an existing rule for the same source, just like the <code>Map</code> did. Then decide what happens to <code>SqlError</code> and <code>SchemaError</code>.</p>
+  <details><summary>Hint</summary><p>Build <code>findOneOption</code> (Request: <code>Path</code>) and <code>findAll</code> (Request: <code>Schema.Void</code>) once, outside <code>RedirectRepo.of</code>. For <code>save</code>, SQLite has <code>INSERT OR REPLACE INTO redirect_rules ${sql.insert(rule)}</code>. Its result is rows, so <code>Effect.asVoid</code> it. End each one with <code>Effect.orDie</code>.</p></details>
+</div>
+<div class="exercise">
+  <h3>Exercise 3 · <code>layerSqlite(filename)</code></h3>
+  <p>Wire it up so the result needs nothing. Start from the <code>tsc</code> error and let it tell you what's missing.</p>
+  <details><summary>Hint</summary><p>Two <code>Layer.provide</code>s, migrator first, then <code>SqliteClient.layer({ filename })</code>. Think about why that order works. Each <code>provide</code> wraps everything above it.</p></details>
+</div>
+<div class="exercise">
+  <h3>Exercise 4 · Restart it</h3>
+  <p>Run <code>bun src/0005/server.ts</code> and submit a rule (use the curl commands from 0004). Stop the server with Ctrl-C, start it again, and look the rule up. <strong>Before you do: predict what the migrator does on the second start.</strong></p>
+<div class="term">curl -X POST localhost:3000/services/marketing/rules \
+  -H 'content-type: application/json' \
+  -d '{"source":"/old-blog","destination":"/blog","service":"marketing"}'
+<span class="c"># Ctrl-C the server, start it again, then:</span>
+curl 'localhost:3000/rules/lookup?source=/old-blog'</div>
+  <p>Then open <code>src/0004/server.ts</code> and <code>src/0005/server.ts</code> side by side. Count the lines that differ.</p>
+</div>
+
+<p>The reference solution is in <code>redirect-portal/solutions/0005/</code>.</p>
+
+<h2>8 · Check yourself</h2>
+<p>Answer from memory first, then check.</p>
+
+<div class="quiz"><script type="application/json">[
+  {
+    "q": "Why can't <code>sql`… WHERE source = ${source}`</code> be abused for SQL injection?",
+    "options": ["Effect strips quotes from every string", "The value becomes a bound parameter", "SQLite rejects queries containing user input", "Path schema forbids any quote characters"],
+    "answer": 1,
+    "why": "The tag sends the SQL text and the values separately. <code>${source}</code> compiles to a <code>?</code> placeholder, so the value is never parsed as SQL."
+  },
+  {
+    "q": "The server starts again on an existing <code>portal.db</code>. What do the migrations do?",
+    "options": ["Recreate the table, dropping all rules", "Fail, because the table already exists", "Ask SqlClient whether a schema changed", "Nothing: applied migrations are recorded, skipped"],
+    "answer": 3,
+    "why": "The migrator keeps its own table of applied migration ids and only runs the new ones. The persistence test relies on this: it builds the layer twice on one file."
+  },
+  {
+    "q": "Why does <code>find</code> decode rows with <code>RedirectRule</code> instead of casting them?",
+    "options": ["The database is another untrusted input", "Casting is forbidden by the compiler", "Decoding makes the SELECT run faster", "SqlClient returns JSON strings, not objects"],
+    "answer": 0,
+    "why": "Whatever is in the file got there somehow: a hand edit, an old app version, a broken migration. The same schema that guards HTTP payloads guards rows."
+  },
+  {
+    "q": "Why does <code>layerSql</code> turn <code>SqlError</code> into a defect with <code>orDie</code>?",
+    "options": ["Defects are cheaper than typed errors", "SqlClient cannot produce typed errors otherwise", "No caller could handle it anyway", "HttpApi converts typed errors into 200s"],
+    "answer": 2,
+    "why": "Typed errors are for outcomes a caller can act on. Nothing in <code>submitRule</code> or the handlers can fix a broken database, so it's a defect: a 500 with the full cause logged. If a caller could retry, you'd widen the interface instead."
+  },
+  {
+    "q": "In <code>layerSqlite</code>, you forget <code>Layer.provide(SqliteClient.layer(…))</code>. When do you find out?",
+    "options": ["First request, as a 500 response", "At compile time: SqlClient still required", "Server start, as a migration error", "Never; Effect creates a default client"],
+    "answer": 1,
+    "why": "The layer's third type parameter still contains <code>SqlClient</code>, so <code>Effect.provide</code> / <code>toWebHandler</code> won't accept it as complete. Missing dependencies are type errors, not runtime surprises."
+  }
+]</script></div>
+<script src="../assets/quiz.js"></script>
+
+<h2>Read next</h2>
+<div class="callout">
+  <span class="label">Primary source</span>
+  <p><code>redirect-portal/node_modules/effect/ai-docs/src/40_sql/10_basics.ts</code>. It covers the same ideas plus <code>Model.Class</code> (one model with separate insert, update and JSON variants) and <code>SqlModel.makeRepository</code>, which generates CRUD for you. It uses the Node driver, but only the import changes.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Ask your teacher</span>
+  <p>Good questions: <em>what about transactions (<code>sql.withTransaction</code>), say to make <code>submitRule</code>'s find-then-save atomic? When is <code>Model.Class</code> worth it over a plain Struct? How do I test against SQLite without a file? (You already did: <code>":memory:"</code>.) Should columns be <code>snake_case</code>, and how would the names get mapped?</em></p>
+</div>
+
+<nav class="lesson-nav">
+  <a href="0004-httpapi-rules-over-http.html">← 0004 Rules over HTTP</a>
+  <a href="../reference/effect-core-cheatsheet.html">Cheat sheet</a>
+  <a href="0006-delete-changing-an-interface.html">0006 Delete →</a>
+</nav>
+
+</main>
+</body>
+</html>
