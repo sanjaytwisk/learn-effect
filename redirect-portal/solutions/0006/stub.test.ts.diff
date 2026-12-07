@@ -1,6 +1,0 @@
-// solutions/0003/stub.test.ts needs one new line in its stub: the compiler
-// demands every method of the interface, even ones this test never calls.
-    RedirectRepo.of({
-      find: () => Effect.succeed(Option.some(owned)),
-+     remove: () => Effect.void,
-      save: (rule) => ...

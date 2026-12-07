@@ -1,8 +1,7 @@
 import { Schema } from "effect"
 import { HttpApi, HttpApiEndpoint, HttpApiGroup } from "effect/http-api"
-import { Path, RedirectRule } from "../0002/rule"
+import { Path, RedirectRule } from "./rule"
 
-// ─── Exercise 1 ────────────────────────────────────────────────────────────
 export class RuleNotFound extends Schema.TaggedError<RuleNotFound>()(
   "RuleNotFound",
   { source: Schema.String },
@@ -11,7 +10,7 @@ export class RuleNotFound extends Schema.TaggedError<RuleNotFound>()(
 
 export class SourceTaken extends Schema.TaggedError<SourceTaken>()(
   "SourceTaken",
-  { source: Schema.String, owner: Schema.String },
+  { source: Schema.NonEmptyString, owner: Schema.String },
   { httpApiStatus: 409 },
 ) {}
 
@@ -21,7 +20,6 @@ export class NotYourRule extends Schema.TaggedError<NotYourRule>()(
   { httpApiStatus: 403 },
 ) {}
 
-// ─── Exercise 2 ────────────────────────────────────────────────────────────
 export class RulesApi extends HttpApiGroup.make("rules").add(
   HttpApiEndpoint.get("list", "/rules", {
     success: Schema.Array(RedirectRule),
@@ -37,12 +35,11 @@ export class RulesApi extends HttpApiGroup.make("rules").add(
     success: RedirectRule,
     error: [SourceTaken, NotYourRule],
   }),
-  // Lesson 0006. The removed rule comes back, so the caller sees what it deleted.
-  HttpApiEndpoint.delete("remove", "/services/:service/rules", {
+  HttpApiEndpoint.delete("delete", "/services/:service/rules", {
     params: { service: Schema.NonEmptyString },
     query: { source: Path },
     success: RedirectRule,
-    error: [RuleNotFound, NotYourRule],
+    error: [NotYourRule, RuleNotFound],
   }),
 ) {}
 

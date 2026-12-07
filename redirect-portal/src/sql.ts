@@ -11,8 +11,8 @@
 import { SqliteClient, SqliteMigrator } from "@effect/sql-sqlite-bun"
 import { Effect, Layer, Schema, pipe } from "effect"
 import { SqlClient, SqlSchema } from "effect/sql"
-import { Path, RedirectRule } from "../0002/rule"
-import { RedirectRepo } from "../0003/repo"
+import { Path, RedirectRule } from "./rule"
+import { RedirectRepo } from "./RedirectRepo"
 
 // ─── Exercise 1 ────────────────────────────────────────────────────────────
 // The database starts empty. Add one migration, keyed "0001_create_redirect_rules",

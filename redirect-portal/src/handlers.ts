@@ -1,9 +1,10 @@
 import { Effect, Layer, Option } from "effect"
 import { HttpApiBuilder } from "effect/http-api"
-import { RedirectRepo, removeRule, submitRule } from "./repo"
+import { RedirectRepo } from "./RedirectRepo"
 import { NotYourRule, PortalApi, RuleNotFound, SourceTaken } from "./api"
+import { storeRule } from "./store-rule"
+import { removeRule } from "./remove-rule"
 
-// ─── Exercise 3 ────────────────────────────────────────────────────────────
 export const RulesHandlers = HttpApiBuilder.group(
   PortalApi,
   "rules",
@@ -12,23 +13,19 @@ export const RulesHandlers = HttpApiBuilder.group(
 
     return handlers.handleAll({
       list: () => repo.all,
+      lookup: ({ query: { source } }) =>
+        Effect.gen(function* () {
+          const rule = yield* repo.find(source)
 
-      lookup: Effect.fn(function* ({ query }) {
-        const found = yield* repo.find(query.source)
-        if (Option.isNone(found)) {
-          return yield* new RuleNotFound({ source: query.source })
-        }
-        return found.value
-      }),
+          if (Option.isNone(rule)) {
+            return yield* new RuleNotFound({ source })
+          }
 
+          return rule.value
+        }),
       submit: ({ params, payload }) =>
-        submitRule(params.service, payload).pipe(
-          // submitRule needs a RedirectRepo. Hand it the one this group got at
-          // build time; otherwise it becomes a per-request requirement.
+        storeRule(params.service, payload).pipe(
           Effect.provideService(RedirectRepo, repo),
-          // Domain errors → API errors. The payload was already decoded against
-          // RedirectRule at the HTTP boundary, so InvalidRule can't happen here:
-          // if it ever does, that's a bug (a defect → 500), not a client error.
           Effect.catchTags({
             RuleConflict: (e) =>
               new SourceTaken({ source: e.source, owner: e.owner }),
@@ -37,8 +34,7 @@ export const RulesHandlers = HttpApiBuilder.group(
             InvalidRule: Effect.die,
           }),
         ),
-
-      remove: ({ params, query }) =>
+      delete: ({ params, query }) =>
         removeRule(params.service, query.source).pipe(
           Effect.provideService(RedirectRepo, repo),
           Effect.catchTags({
@@ -51,7 +47,6 @@ export const RulesHandlers = HttpApiBuilder.group(
   }),
 )
 
-// ✅ Given: the whole API as one layer. It still needs a RedirectRepo.
 export const ApiRoutes = HttpApiBuilder.layer(PortalApi, {
   openapiPath: "/openapi.json",
 }).pipe(Layer.provide(RulesHandlers))

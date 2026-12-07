@@ -1,19 +1,12 @@
-/**
- * Lesson 0005 — ✅ Given: lesson 0004's server, now on SQLite.
- *
- *   bun src/0005/server.ts
- *
- * Compare with ../0004/server.ts: one line changed. The rules live in
- * portal.db, so they survive a restart.
- */
 import { Layer } from "effect"
 import { HttpRouter, HttpServer } from "effect/http"
-import { ApiRoutes } from "../0004/handlers"
+import { ApiRoutes } from "./handlers"
 import { layerSqlite } from "./sql"
 
 const app = HttpRouter.toWebHandler(
   ApiRoutes.pipe(
     Layer.provide(layerSqlite("portal.db")),
+    // Layer.provide(RedirectRepo.layerMemory),
     Layer.provide(HttpServer.layerServices),
   ),
 )
