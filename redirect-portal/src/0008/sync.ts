@@ -18,9 +18,19 @@ import {
 // The "decide" half of 0007's syncService, on its own: submit each raw rule
 // for `service`, and report what was saved and what was rejected.
 // Effect.fn("applyRules"), annotated Effect.fn.Return<ServiceReport, never, RedirectRepo>.
-export const applyRules = (service: string, inputs: ReadonlyArray<unknown>) => {
-  // TODO
-}
+export const applyRules = Effect.fn("applyRules")(function* (
+  service: string,
+  inputs: ReadonlyArray<unknown>,
+): Effect.fn.Return<ServiceReport, never, RedirectRepo> {
+  const [saved, rejected] = yield* Effect.partition(inputs, (input) =>
+    submitRule(service, input),
+  )
+  return {
+    service,
+    saved,
+    rejected,
+  }
+})
 
 // ─── Exercise 4 ────────────────────────────────────────────────────────────
 // Sync every service so that the outcome never depends on timing:
@@ -29,6 +39,30 @@ export const applyRules = (service: string, inputs: ReadonlyArray<unknown>) => {
 //      time, in the order of `sources`. Earlier in the list = higher priority.
 // Unavailable services go in `unavailable`, as in 0007.
 // Effect.fn("syncInOrder"), annotated Effect.fn.Return<SyncSummary, never, RedirectRepo>.
-export const syncInOrder = (sources: ReadonlyArray<RuleSource>) => {
-  // TODO
-}
+export const syncInOrder = Effect.fn("syncInOrder")(function* (
+  sources: ReadonlyArray<RuleSource>,
+  concurrency: number = 4,
+): Effect.fn.Return<SyncSummary, never, RedirectRepo> {
+  const [fetched, unavailable] = yield* Effect.partition(
+    sources,
+    (source) =>
+      fetchWithRetry(source).pipe(
+        Effect.map((result) => ({
+          service: source.service,
+          result,
+        })),
+      ),
+    {
+      concurrency,
+    },
+  )
+
+  const reports = yield* Effect.all(
+    fetched.map(({ service, result }) => applyRules(service, result)),
+  )
+
+  return {
+    reports,
+    unavailable,
+  }
+})

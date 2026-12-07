@@ -75,6 +75,31 @@ Effect.fail(<span class="k">new</span> RuleNotFound({ path }))
 <tr><td><code>HttpApiTest.groups(Api, ["g"])</code></td><td>Typed in-memory client for tests</td></tr>
 </table>
 
+<h2>Logging (0010)</h2>
+<table>
+<tr><th>Use</th><th>When</th></tr>
+<tr><td><code>Effect.logDebug/logInfo/logWarning/logError("what happened")</code></td><td>One line; <code>Effect&lt;void&gt;</code>, so no type changes. Below Info is dropped by default</td></tr>
+<tr><td><code>Effect.annotateLogs("key", value)</code> / <code>({ k: v })</code></td><td>Data on every line logged while the wrapped effect runs, however deep</td></tr>
+<tr><td><code>Effect.withLogSpan("label")</code></td><td>Adds <code>label=123ms</code> to every line inside; also as <code>Effect.fn</code>'s 2nd argument</td></tr>
+<tr><td><code>Effect.tapError((e) =&gt; …)</code></td><td>Side effect on failure; the error passes through unchanged</td></tr>
+<tr><td><code>Logger.layer([Logger.consoleJson])</code></td><td>Replace where lines go (tests: <code>Logger.make</code> into an array)</td></tr>
+<tr><td><code>Layer.succeed(References.MinimumLogLevel, "Debug")</code></td><td>Change the threshold</td></tr>
+<tr><td><code>Layer.unwrap(Effect.gen(… return layer))</code></td><td>A value (e.g. config) decides which layer to build</td></tr>
+</table>
+
+<h2>Scheduling &amp; background jobs (0011)</h2>
+<table>
+<tr><th>Use</th><th>When</th></tr>
+<tr><td><code>Effect.repeat(Schedule.spaced("5 minutes"))</code></td><td>Run now, then again 5 min after each success ends. Stops at the first failure</td></tr>
+<tr><td><code>Schedule.fixed(d)</code></td><td>A steady rate that catches up after a slow run (<code>spaced</code> never does)</td></tr>
+<tr><td><code>Effect.catchDefect((d) =&gt; …)</code></td><td>Handle a defect (bug, <code>orDie</code>). Narrower than <code>catchCause</code>, which also sees interruption</td></tr>
+<tr><td><code>Effect.forkScoped</code></td><td>Background fiber owned by the scope (a layer's = the app's lifetime). <code>forkChild</code>: the parent fiber's. <code>forkDetach</code>: nobody's</td></tr>
+<tr><td><code>Effect.onInterrupt(() =&gt; …)</code></td><td>Run something when the fiber is told to stop</td></tr>
+<tr><td><code>Layer.effectDiscard(effect)</code></td><td>A layer that <em>does</em> something (starts a job) and provides nothing</td></tr>
+<tr><td><code>Layer.launch(layer)</code></td><td>Build it, then wait forever: <code>Effect&lt;never, E&gt;</code>, the app's main</td></tr>
+<tr><td><code>Config.Duration("X")</code></td><td>Reads <code>"30 seconds"</code>, <code>"1 hour"</code>. <code>Duration.format</code> → <code>"30s"</code></td></tr>
+</table>
+
 <h2>Running (only at the edge)</h2>
 <table>
 <tr><th>Runner</th><th>Returns</th></tr>

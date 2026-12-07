@@ -73,6 +73,10 @@ export const layerSql = Layer.effect(
       all: findAall().pipe(Effect.orDie),
       save: (rule) => insertRule(rule).pipe(Effect.orDie),
       remove: (source) => removeRule(source).pipe(Effect.orDie),
+      atomically: (effect) =>
+        sql
+          .withTransaction(effect)
+          .pipe(Effect.catchTag("SqlError", Effect.die)),
     })
   }),
 )

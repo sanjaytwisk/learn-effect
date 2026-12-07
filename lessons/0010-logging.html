@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Logging: seeing what the sync did</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<main>
+
+<p class="eyebrow">Lesson 0010 · Redirect Portal · Effect 4.1</p>
+<h1>Logging: seeing what the sync did</h1>
+<p class="subtitle">The sync retries, times out, rejects rules and gives up on services, and you only find out from the summary it returns at the end. This lesson makes it report on itself as it goes, in a way you can search and test.</p>
+
+<p>Run the 0007 demo again and imagine it's 3 a.m. and <code>/summer-sale</code> points to the wrong place. Did shop answer? On which attempt? Did legacy time out, or was it down? The <code>SyncSummary</code> can't tell you, because it only knows how things ended.</p>
+<p>This lesson's single win: <strong>log lines are effects, and their context travels with the fiber.</strong> You say <em>once</em> that some work is about <code>shop</code>, and every line inside it, however deep, carries <code>service=shop</code>.</p>
+
+<h2>1 · A log line is an effect</h2>
+
+<pre><code>yield* Effect.logInfo("applied")
+<span class="c">// Effect&lt;void, never, never&gt;: it can't fail, and it needs nothing</span></code></pre>
+
+<p>There's one function per level: <code>logDebug</code>, <code>logInfo</code>, <code>logWarning</code>, <code>logError</code> (and <code>log</code>, which means Info). By default, lines below Info are dropped. Because logging can't fail and needs no service, <strong>adding it never changes a type</strong>. The type tests in this lesson only confirm that, and the real grading is done by tests that read the log lines.</p>
+
+<p>Put the facts in <strong>annotations</strong>, not in the message. The message says <em>what happened</em> and never changes. The annotations hold the data:</p>
+
+<pre><code>Effect.logWarning("attempt failed").pipe(
+  Effect.annotateLogs("reason", error.reason),
+)
+<span class="c">// level=WARN message="attempt failed" reason=503</span></code></pre>
+
+<p>Your team can now search for <code>message="attempt failed"</code> and group by <code>reason</code>. They couldn't do that with <code>`shop attempt 2 failed: 503`</code>.<span class="sidenote"><code>annotateLogs</code> also takes an object: <code>Effect.annotateLogs({ saved: 2, rejected: 1 })</code>.</span></p>
+
+<h2>2 · Context travels with the fiber</h2>
+
+<p><code>annotateLogs</code> doesn't add to one line. It wraps an <em>effect</em>, and every line logged while that effect runs gets the annotation, including lines from functions it calls. <code>fetchLogged</code> never needs to know the service name:</p>
+
+<pre><code>fetchLogged(source).pipe(
+  Effect.annotateLogs("service", source.service),
+)
+<span class="c">// every "fetching", "attempt failed", "giving up" inside → service=shop</span></code></pre>
+
+<p>Lesson 8's question comes back here. <strong>The annotation has to go where the service name is still known.</strong> In phase 1 that's the function you give to <code>partition</code>: you have the <code>source</code>. In phase 2 it's the <code>.map</code> over <code>fetched</code>, which is why you kept the <code>service</code> next to each <code>result</code>. Wrap the whole sync and you have no single name to give it. Annotate only phase 1, and the "applied" lines lose their service.</p>
+
+<p>A <strong>log span</strong> works the same way, and it adds the time since the span started to every line inside it: <code>sync=2013ms</code>. With <code>Effect.fn</code> you can add it as a second argument, a pipe step for the whole function:</p>
+
+<pre><code>Effect.fn("syncObserved")(
+  function* (…) { … },
+  Effect.withLogSpan("sync"),
+)</code></pre>
+
+<h2>3 · Order is policy, again</h2>
+
+<p><code>Effect.tapError(f)</code> runs <code>f</code> when the effect fails, then fails with the same error. It's a side channel, just like logging. In 0007 you saw that putting the timeout before or after the retry changes the behavior. The same goes for <code>tapError</code>:</p>
+
+<pre><code>fetchOnce(source).pipe(
+  Effect.tapError(…),   <span class="c">// inside the retry: once per failed attempt</span>
+  Effect.retry({ … }),
+  Effect.tapError(…),   <span class="c">// outside: once, after the last retry fails</span>
+)</code></pre>
+
+<p>That's the difference between a warning (we'll try again) and an error (we gave up).</p>
+
+<h2>4 · A logger is a layer</h2>
+
+<p>Where lines go is decided by the <strong>loggers</strong> installed in the fiber, and you install them with a layer. <code>Logger.layer([Logger.consoleJson])</code> replaces the default console logger with one JSON line per entry. <code>Layer.succeed(References.MinimumLogLevel, "Debug")</code> lowers the threshold. That has two consequences:</p>
+<ul>
+  <li><strong>Tests capture logs</strong> by installing a logger that pushes into an array. Look at <code>capturing</code> in <code>sync.test.ts</code>: about 20 lines, and no mocks.</li>
+  <li><strong>Config can choose the logger.</strong> That's 0009's pattern again, with one new piece. The <em>value</em> you read decides <em>which layer</em> to build, so you build the layer inside an effect, and <code>Layer.unwrap</code> turns <code>Effect&lt;Layer&gt;</code> into a <code>Layer</code>:</li>
+</ul>
+
+<pre><code>Layer.unwrap(
+  Effect.gen(function* () {
+    const format = yield* <span class="c">/* Config … */</span>
+    return format === "json" ? jsonLayer : prettyLayer
+  }),
+)
+<span class="c">// Layer&lt;never, ConfigError&gt;: a bad LOG_FORMAT stops startup, as in 0009</span></code></pre>
+
+<h2>5 · Your turn</h2>
+
+<div class="term">cd redirect-portal
+bun run check 0010     <span class="c"># red until you're done</span></div>
+
+<div class="exercise">
+  <h3>Exercise 1 · <code>fetchLogged</code></h3>
+  <p>In <code>src/0010/sync.ts</code>: 0007's <code>fetchWithRetry</code>, with the same timeout and retry policy, plus three kinds of lines: Debug <code>"fetching"</code> before every attempt, Warn <code>"attempt failed"</code> after every failed attempt, and Error <code>"giving up"</code> once at the end. Both of the last two carry a <code>reason</code> annotation. Build on <code>fetchOnce</code>, not <code>fetchWithRetry</code>: the retry has to wrap your warning.</p>
+  <details><summary>Hint</summary><p>Start from <code>Effect.logDebug("fetching").pipe(Effect.andThen(fetchOnce(source)), …)</code>, so the Debug line is part of each attempt. Then <code>tapError</code>, <code>retry</code>, <code>tapError</code>.</p></details>
+</div>
+<div class="exercise">
+  <h3>Exercise 2 · <code>syncObserved</code></h3>
+  <p>Same file: 0008's <code>syncInOrder</code> (copy it as a start), using <code>fetchLogged</code>, plus an Info <code>"applied"</code> with <code>{ saved, rejected }</code> counts per service, and an Info <code>"sync done"</code> with <code>{ services, unavailable }</code> at the end. Every line about one service carries <code>service</code>. The <code>"sync done"</code> line doesn't, and everything is inside the <code>"sync"</code> log span.</p>
+  <details><summary>Hint</summary><p>Two <code>annotateLogs("service", …)</code>, one per phase, each on the per-service effect. For <code>"applied"</code>: <code>applyRules(…).pipe(Effect.tap((report) =&gt; …))</code>.</p></details>
+</div>
+<div class="exercise">
+  <h3>Exercise 3 · <code>LoggingLayer</code></h3>
+  <p>In <code>src/0010/logging.ts</code>: read <code>LOG_LEVEL</code> (<code>Config.LogLevel</code>, default <code>"Info"</code>) and <code>LOG_FORMAT</code> (<code>"pretty"</code> or <code>"json"</code>, default <code>"pretty"</code>), and return one layer that installs the right logger <em>and</em> sets the minimum level.</p>
+  <details><summary>Hint</summary><p><code>Schema.Literals(["pretty", "json"])</code> with <code>Config.schema</code>. Return <code>Layer.mergeAll(Logger.layer([…]), Layer.succeed(References.MinimumLogLevel, level))</code> from inside <code>Layer.unwrap(Effect.gen(…))</code>.</p></details>
+</div>
+<div class="exercise">
+  <h3>Exercise 4 · Read a real run</h3>
+  <p>In <code>src/0010/sync-demo.ts</code>, run the first command <em>before</em> you change anything, then add <code>LoggingLayer</code> to <code>AppLayer</code> and run all four. <strong>Predict first</strong>: how many lines does legacy produce at Info, and at Debug? What's the <code>sync=</code> time on <code>"giving up"</code>, and why that number? What does the last command (lowercase <code>debug</code>) do?</p>
+</div>
+
+<p>The reference solution is in <code>redirect-portal/solutions/0010/</code>. Nothing earlier changes in this lesson, but <code>bun run check:all</code> is still a good habit.</p>
+
+<h2>6 · Check yourself</h2>
+<p>Answer from memory first, then check.</p>
+
+<div class="quiz"><script type="application/json">[
+  {
+    "q": "Adding <code>Effect.logWarning</code> to <code>fetchLogged</code> changes its type how?",
+    "options": ["It adds a Logger requirement", "None, logging is fully invisible", "It adds a LogError failure", "It turns success into void"],
+    "answer": 1,
+    "why": "Logging can't fail and needs no service: the logger comes from the fiber, with a default always present. So the type tests stay the same, and only tests that capture the lines can grade them."
+  },
+  {
+    "q": "Where must <code>annotateLogs(\"service\", …)</code> go in <code>syncObserved</code>?",
+    "options": ["Around the whole sync, once only", "Inside fetchOnce, next to the timeout", "On the final sync done line", "On each per-service effect, both phases"],
+    "answer": 3,
+    "why": "An annotation covers every line logged while the wrapped effect runs. You need one name per service, so it goes where the name is known: the function you give to <code>partition</code> in phase 1 and the <code>.map</code> over <code>fetched</code> in phase 2."
+  },
+  {
+    "q": "A <code>tapError</code> placed <em>after</em> <code>Effect.retry</code> runs when?",
+    "options": ["Once, after the final attempt fails", "After every single failed attempt, retried", "Before each attempt, including the first", "Never, because retry swallows all errors"],
+    "answer": 0,
+    "why": "<code>retry</code> only fails once its policy runs out, so a <code>tapError</code> outside it sees one failure: the last one. Put it inside, before <code>retry</code>, and it sees every attempt. Order is policy."
+  },
+  {
+    "q": "Why does <code>LoggingLayer</code> need <code>Layer.unwrap</code>?",
+    "options": ["Loggers must run inside a Scope", "Config cannot be read inside layers", "The config value picks which layer", "Layer.mergeAll only accepts plain effect values"],
+    "answer": 2,
+    "why": "<code>SyncSettings.layer</code> read config and built a service from it. Here the config decides which <em>layer</em> to use, so you get <code>Effect&lt;Layer, ConfigError&gt;</code>, and <code>Layer.unwrap</code> turns that into a <code>Layer&lt;never, ConfigError&gt;</code>."
+  }
+]</script></div>
+<script src="../assets/quiz.js"></script>
+
+<div class="callout">
+  <span class="label">Ask your teacher</span>
+  <p>Good questions: <em>Should each rejected rule get its own Warning line, or is a count enough? What's the difference between a log span and the span <code>Effect.fn("name")</code> creates? How would these logs reach Datadog or Grafana in production?</em></p>
+</div>
+
+<nav class="lesson-nav">
+  <a href="0009-config.html">← 0009 Config</a>
+  <a href="../reference/effect-core-cheatsheet.html">Cheat sheet</a>
+  <a href="0011-scheduled-sync.html">0011 Scheduled sync →</a>
+</nav>
+
+</main>
+</body>
+</html>

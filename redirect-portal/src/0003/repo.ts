@@ -4,7 +4,7 @@
  *
  * Run the feedback loop:   bun run check 0003
  */
-import { Context, Data, Effect, Layer, Option, Ref } from "effect"
+import { Context, Data, Effect, Layer, Option, Ref, Semaphore } from "effect"
 import {
   ForeignRule,
   ingestRule,
@@ -27,12 +27,16 @@ export class RedirectRepo extends Context.Service<
     save: (rule: RedirectRule) => Effect.Effect<void>
     all: Effect.Effect<ReadonlyArray<RedirectRule>>
     remove: (source: string) => Effect.Effect<void>
+    atomically: <A, E, R>(
+      effect: Effect.Effect<A, E, R>,
+    ) => Effect.Effect<A, E, R>
   }
 >()("redirect-portal/RedirectRepo") {
   static readonly layerMemory = Layer.effect(
     RedirectRepo,
     Effect.gen(function* () {
       const store = yield* Ref.make(new Map<string, RedirectRule>())
+      const lock = yield* Semaphore.make(1)
       return RedirectRepo.of({
         all: Ref.get(store).pipe(Effect.map((s) => Array.from(s.values()))),
         find: (source) =>
@@ -48,6 +52,7 @@ export class RedirectRepo extends Context.Service<
             nextStore.delete(source)
             return nextStore
           }),
+        atomically: Semaphore.withPermit(lock),
       })
     }),
   )
@@ -84,24 +89,28 @@ export const submitRule = Effect.fn("submitRule")(function* (
   const ingestedRule = yield* ingestRule(service, input)
   const redirectRepo = yield* RedirectRepo
 
-  const ruleExists = yield* redirectRepo.find(ingestedRule.source)
+  return yield* redirectRepo.atomically(
+    Effect.gen(function* () {
+      const ruleExists = yield* redirectRepo.find(ingestedRule.source)
 
-  const conflictingRule = Option.filter(
-    ruleExists,
-    (rule) => rule.service !== service,
+      const conflictingRule = Option.filter(
+        ruleExists,
+        (rule) => rule.service !== service,
+      )
+
+      if (Option.isSome(conflictingRule)) {
+        return yield* new RuleConflict({
+          source: conflictingRule.value.source,
+          owner: conflictingRule.value.service,
+          challenger: service,
+        })
+      }
+
+      yield* redirectRepo.save(ingestedRule)
+
+      return ingestedRule
+    }),
   )
-
-  if (Option.isSome(conflictingRule)) {
-    return yield* new RuleConflict({
-      source: conflictingRule.value.source,
-      owner: conflictingRule.value.service,
-      challenger: service,
-    })
-  }
-
-  yield* redirectRepo.save(ingestedRule)
-
-  return ingestedRule
 })
 
 export class UnknownRule extends Data.TaggedError("UnknownRule")<{
@@ -113,20 +122,25 @@ export const removeRule = Effect.fn("removeRule")(function* (
   source: string,
 ) {
   const redirectRepo = yield* RedirectRepo
-  const rule = yield* redirectRepo.find(source)
 
-  if (Option.isNone(rule)) {
-    return yield* new UnknownRule({ source })
-  }
+  return yield* redirectRepo.atomically(
+    Effect.gen(function* () {
+      const rule = yield* redirectRepo.find(source)
 
-  if (rule.value.service !== service) {
-    return yield* new ForeignRule({
-      service: service,
-      claimedBy: rule.value.service,
-    })
-  }
+      if (Option.isNone(rule)) {
+        return yield* new UnknownRule({ source })
+      }
 
-  yield* redirectRepo.remove(source)
+      if (rule.value.service !== service) {
+        return yield* new ForeignRule({
+          service: service,
+          claimedBy: rule.value.service,
+        })
+      }
 
-  return rule.value
+      yield* redirectRepo.remove(source)
+
+      return rule.value
+    }),
+  )
 })

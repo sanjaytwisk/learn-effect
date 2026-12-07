@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Config: the sync's knobs</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<main>
+
+<p class="eyebrow">Lesson 0009 · Redirect Portal · Effect 4.1</p>
+<h1>Config: the sync's knobs move out of the code</h1>
+<p class="subtitle">Lesson 8 made the list order decide who wins. Right now, changing that order means changing code and deploying. This lesson moves the order, and the concurrency, into environment variables.</p>
+
+<p>Two values in your sync are really decisions for whoever runs the portal, not for whoever writes it: <strong>which service wins a conflict</strong> (the order of the <code>sources</code> array) and <strong>how many services to fetch at once</strong> (the <code>4</code> in <code>syncInOrder</code>). Both become configuration: <code>SYNC_PRIORITY=shop,marketing</code> and <code>SYNC_CONCURRENCY=2</code>.</p>
+<p>This lesson's single win: <strong>read config once, in a layer, and turn it into a plain service.</strong> A typo then stops the app at startup, and the rest of your code never sees a <code>ConfigError</code>.</p>
+
+<h2>1 · Config is an Effect</h2>
+
+<pre><code>const n = yield* Config.Int("SYNC_CONCURRENCY")
+<span class="c">// Config&lt;number&gt; extends Effect&lt;number, ConfigError&gt;, so you can yield* it</span></code></pre>
+
+<p>A <code>Config</code> describes a value to read, and where to read it from. Running it reads from the current <code>ConfigProvider</code>, which by default is <code>process.env</code>.<span class="sidenote">Bun also loads a <code>.env</code> file from the current folder automatically, so the same code works with <code>.env</code> files in development and real environment variables in production.</span></p>
+
+<p>Environment variables are always strings. Config decodes them for you with <strong>Schema</strong>, the same tool as lesson 0002, so <code>"2"</code> becomes <code>2</code>, and <code>"four"</code> becomes a <code>ConfigError</code> rather than a silent <code>NaN</code>.</p>
+
+<table>
+  <thead><tr><th>You write</th><th>You get</th></tr></thead>
+  <tbody>
+    <tr><td><code>Config.String("NAME")</code>, <code>Config.Int("NAME")</code></td><td>One value; <code>ConfigError</code> if it's missing or invalid</td></tr>
+    <tr><td><code>Config.Array(schema, "NAME")</code></td><td>A comma-separated list, each item decoded with <code>schema</code></td></tr>
+    <tr><td><code>Config.schema(schema, "NAME")</code></td><td>One value decoded with any schema, including your own checks</td></tr>
+    <tr><td><code>.pipe(Config.withDefault(4))</code></td><td>4 if the variable is <em>missing</em>. An <em>invalid</em> value still fails.</td></tr>
+  </tbody>
+</table>
+
+<p>Validation uses the Schema checks you already know: <code>Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))</code> rejects <code>0</code>, and <code>Schema.Trim</code> turns <code>" shop"</code> into <code>"shop"</code> while decoding.</p>
+
+<h2>2 · Where to read it: once, in a layer</h2>
+
+<p>You could <code>yield* Config.Int(...)</code> right inside the sync. Look at what that does to its type:</p>
+
+<pre><code><span class="c">// Config read inside the sync: every run can fail on config</span>
+syncConfigured: Effect&lt;SyncSummary, <strong>ConfigError</strong>, RedirectRepo&gt;
+
+<span class="c">// Config read by a layer: only startup can fail on config</span>
+SyncSettings.layer: Layer&lt;SyncSettings, <strong>ConfigError</strong>, never&gt;
+syncConfigured:     Effect&lt;SyncSummary, <strong>never</strong>, RedirectRepo | SyncSettings&gt;</code></pre>
+
+<p>In the first version, a typo in <code>SYNC_CONCURRENCY</code> is found when the first sync runs, perhaps at 3 a.m. In the second, the app refuses to start, and the deploy fails while someone is watching it. It's the same pattern as <code>layerSqlite</code> in 0005: <code>SqlError | MigrationError</code> sit in the <em>layer's</em> error slot, and the repo's methods can't fail.</p>
+
+<p>There's a testing bonus too. <code>syncConfigured</code> only knows a <code>SyncSettings</code> service, so its tests hand it plain values with <code>Layer.succeed</code>, exactly like the stub in 0003. No environment variables are involved. The layer itself is tested by swapping where Config reads from, which is, of course, a layer:</p>
+
+<pre><code>SyncSettings.layer.pipe(
+  Layer.provide(
+    ConfigProvider.layer(ConfigProvider.fromEnv({ env: { SYNC_PRIORITY: "shop" } })),
+  ),
+)</code></pre>
+
+<h2>3 · The priority list</h2>
+
+<p><code>byPriority(sources, priority)</code> in <code>settings.ts</code> is given. It sorts the sources so the listed services come first, in the configured order. Then 0008's <code>syncInOrder</code> does the rest: the list order <em>is</em> the priority, so you only have to hand it the right list.<span class="sidenote">A service that isn't listed still syncs, after all the listed ones, in its original order. Skipping it, or refusing to start, would also be defensible. That choice is a good "Ask your teacher" question.</span></p>
+
+<h2>4 · Your turn</h2>
+
+<div class="term">cd redirect-portal
+bun run check 0009     <span class="c"># red until you're done</span></div>
+
+<div class="exercise">
+  <h3>Exercise 1 · <code>SyncSettings</code> and its layer</h3>
+  <p>In <code>src/0009/settings.ts</code>: declare the service (<code>priority</code>, <code>concurrency</code>), then add <code>static readonly layer</code> that reads <code>SYNC_PRIORITY</code> and <code>SYNC_CONCURRENCY</code>. The rules are in the file's comments, and the tests check each one, including the bad values that must stop startup.</p>
+  <details><summary>Hint</summary><p>It's <code>Layer.effect(SyncSettings, Effect.gen(…))</code>, like <code>layerMemory</code>. Inside: <code>yield* Config.Array(Schema.Trim.check(Schema.isMinLength(1)), "SYNC_PRIORITY")</code>, and <code>yield* Config.schema(Schema.Int.check(…), "SYNC_CONCURRENCY").pipe(Config.withDefault(4))</code>. Return <code>SyncSettings.of({ priority, concurrency })</code>.</p></details>
+</div>
+<div class="exercise">
+  <h3>Exercise 2 · <code>syncInOrder</code> takes a concurrency</h3>
+  <p>In <code>src/0008/sync.ts</code>: add a second parameter <code>concurrency: number = 4</code> and use it in phase 1. The default keeps every 0008 test green without changing them. <code>check:all</code> confirms that.</p>
+</div>
+<div class="exercise">
+  <h3>Exercise 3 · <code>syncConfigured</code></h3>
+  <p>In <code>src/0009/sync.ts</code>: get the settings, order the sources with <code>byPriority</code>, and call <code>syncInOrder</code> with the configured concurrency. It's three lines. The type test checks the error slot is <code>never</code>: no Config in here.</p>
+</div>
+<div class="exercise">
+  <h3>Exercise 4 · Wire it up and run it</h3>
+  <p>In <code>src/0009/sync-demo.ts</code>, replace <code>Layer.empty</code> with one layer that provides both a <code>RedirectRepo</code> (SQLite on <code>":memory:"</code>) and <code>SyncSettings</code> (from the real environment). Then run the four commands at the top of the file. <strong>Predict each one first</strong>: does it start? Who owns <code>/summer-sale</code>?</p>
+  <details><summary>Hint</summary><p>The two layers don't need each other, so put them side by side with <code>Layer.mergeAll(a, b)</code>. Hover over <code>AppLayer</code> afterwards and read its error type: that's the complete list of what can go wrong at startup.</p></details>
+</div>
+
+<p>Finish with <code>bun run check:all</code>: this lesson edits 0008. The reference solution is in <code>redirect-portal/solutions/0009/</code>, and <code>sync-0008.ts</code> there is the full copy of the edited <code>0008/sync.ts</code>.</p>
+
+<h2>5 · Check yourself</h2>
+<p>Answer from memory first, then check.</p>
+
+<div class="quiz"><script type="application/json">[
+  {
+    "q": "<code>syncConfigured</code> does <code>yield* Config.Int(\"SYNC_CONCURRENCY\")</code> itself instead of using <code>SyncSettings</code>. What changes?",
+    "options": ["Nothing changes; Config values get cached", "Config is then read just once", "ConfigError lands in its error type", "The tests need fewer layers provided"],
+    "answer": 2,
+    "why": "A <code>Config</code> is an Effect that can fail with <code>ConfigError</code>, so yielding it adds that error to the sync's type. A bad value is now found on the first sync, not at startup, and the sync's tests suddenly need environment variables."
+  },
+  {
+    "q": "Why does <code>SYNC_CONCURRENCY=four</code> give a <code>ConfigError</code> instead of <code>NaN</code>?",
+    "options": ["Config decodes the string through Schema", "Bun rejects non-numeric environment variable values", "withDefault replaces anything that isn't valid", "parseInt throws on letters in JavaScript"],
+    "answer": 0,
+    "why": "Environment variables are always strings. <code>Config.Int</code> is <code>Config.schema(Schema.Int)</code>: it decodes <code>\"2\"</code> to <code>2</code> and rejects <code>\"four\"</code>. <code>withDefault</code> only applies when the variable is <em>missing</em>, never when it's invalid."
+  },
+  {
+    "q": "How do the <code>syncConfigured</code> tests choose their priority list?",
+    "options": ["They set process.env before each test", "They pass a ConfigProvider into syncConfigured", "They load a .env file first", "They provide SyncSettings with Layer.succeed"],
+    "answer": 3,
+    "why": "<code>syncConfigured</code> only knows the <code>SyncSettings</code> service, so a test provides one with plain values. Only the tests for <code>SyncSettings.layer</code> itself need a <code>ConfigProvider</code>."
+  },
+  {
+    "q": "<code>AppLayer</code>'s error type is <code>SqlError | MigrationError | ConfigError</code>. When can those happen?",
+    "options": ["During every sync, on each run", "Only while building layers, at startup", "Whenever a request reaches the portal", "Never, since Effect retries them automatically"],
+    "answer": 1,
+    "why": "A layer's error type covers building it. Once it's built, the services it provides have their own error types, and the sync's is <code>never</code>. Every one of those failures happens before the app does any work."
+  }
+]</script></div>
+<script src="../assets/quiz.js"></script>
+
+<div class="callout">
+  <span class="label">Ask your teacher</span>
+  <p>Good questions: <em>Should an unlisted service be skipped, or stop startup? How could settings change without a restart? What about secrets such as API tokens (<code>Config.Redacted</code>)?</em></p>
+</div>
+
+<nav class="lesson-nav">
+  <a href="0008-atomic-writes.html">← 0008 Atomic writes</a>
+  <a href="../reference/effect-core-cheatsheet.html">Cheat sheet</a>
+  <a href="0010-logging.html">0010 Logging →</a>
+</nav>
+
+</main>
+</body>
+</html>

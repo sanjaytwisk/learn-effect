@@ -33,6 +33,7 @@ test("a conflicting rule is never saved", async () => {
         Effect.sync(() => {
           saved = saved.filter((rule) => rule.source !== source)
         }),
+      atomically: (effect) => effect,
     }),
   )
 
